@@ -16,6 +16,7 @@ const BUSINESS_ENGINE_ENABLED =
   process.env.BUSINESS_ENGINE_ENABLED?.toLowerCase() !== "false";
 
 export interface BusinessProfile {
+  schema_version?: string;
   currency?: string;
   monthly_infrastructure_cost?: number | string;
   total_active_container_count?: number;
@@ -25,6 +26,7 @@ export interface BusinessProfile {
   service_inputs?: Record<string, any>;
   infrastructure_degradation_multiplier?: number | string;
   manual_fix_time_override_minutes?: number | null;
+  field_provenance?: unknown[];
 
   // Legacy names are accepted only as explicit migration inputs. They are never
   // emitted to the live BI engine.
@@ -48,24 +50,7 @@ export interface BusinessProfile {
 export interface ImpactCalculation {
   calculation_id: string;
   incident_id: string;
-  impact: {
-    burn_rate_per_minute: number;
-    projected_savings_usd: number;
-    estimated_manual_loss_usd: number;
-    auto_sre_loss_usd: number;
-    revenue_loss_usd: number;
-    infrastructure_waste_usd: number;
-    triage_overhead_usd: number;
-  };
-  confidence: {
-    score: number;
-    level: "HIGH" | "MEDIUM" | "LOW";
-  };
-  service_type: string;
-  burn_rate_per_minute: number;
-  audit: {
-    calculation_timestamp_utc: string;
-  };
+  [key: string]: any;
 }
 
 export class BusinessEngineHttpError extends Error {
@@ -89,8 +74,44 @@ function unwrapProfile(rawProfile: any): any {
   return rawProfile.profile?.profile ?? rawProfile.profile ?? rawProfile;
 }
 
+const SERVICE_KEYS = [
+  "PAYMENT",
+  "ORDER",
+  "AUTH",
+  "API_GATEWAY",
+  "REDIS",
+  "POSTGRESQL",
+] as const;
+
+function canonicalService(value: unknown): string | null {
+  if (!present(value)) return null;
+  const raw = String(value).trim().toUpperCase().replace(/[-\s]/g, "_");
+  return SERVICE_KEYS.includes(raw as (typeof SERVICE_KEYS)[number]) ? raw : null;
+}
+
+function nestedInputForService(inputs: Record<string, any>, service: string): Record<string, any> | null {
+  const aliases: Record<string, string[]> = {
+    PAYMENT: ["PAYMENT", "Payment", "payment"],
+    ORDER: ["ORDER", "Order", "order"],
+    AUTH: ["AUTH", "Auth", "auth"],
+    API_GATEWAY: ["API_GATEWAY", "ApiGateway", "api_gateway", "apiGateway"],
+    REDIS: ["REDIS", "Redis", "redis"],
+    POSTGRESQL: ["POSTGRESQL", "Postgresql", "postgresql", "PostgreSQL"],
+  };
+
+  for (const key of aliases[service] ?? [service]) {
+    const value = inputs[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return { ...value };
+    }
+  }
+  return null;
+}
+
 /**
- * Translate the stored/legacy Laptop 1 profile into the strict Mark-1 BI schema.
+ * Translate the stored/legacy Laptop 1 profile into BusinessProfileV1.
+ * BusinessProfileV1 requires one root `service` and a FLAT `service_inputs`
+ * object for that service. It is not a dictionary keyed by service name.
  * Returns null whenever required fields cannot be mapped without guessing.
  */
 export function mapBusinessProfileToLiveSchema(
@@ -107,51 +128,52 @@ export function mapBusinessProfileToLiveSchema(
     p.sre_hourly_cost ?? p.sre_hourly_rate_usd ?? p.sre_hourly_rate;
   const activeIncidentEngineers =
     p.active_incident_engineers ?? p.incident_engineers;
+  const service = canonicalService(p.service);
 
   if (
     !present(monthlyInfrastructureCost) ||
     !present(totalActiveContainerCount) ||
     !present(sreHourlyCost) ||
-    !present(activeIncidentEngineers)
+    !present(activeIncidentEngineers) ||
+    !service
   ) {
     return null;
   }
 
-  const serviceInputs: Record<string, any> = {};
   const rawServiceInputs = p.service_inputs;
+  let serviceInputs: Record<string, any> | null = null;
 
-  if (rawServiceInputs && typeof rawServiceInputs === "object" && !Array.isArray(rawServiceInputs)) {
-    const entries = Object.entries(rawServiceInputs);
-    const looksNested = entries.some(([, value]) =>
-      value !== null && typeof value === "object" && !Array.isArray(value)
+  if (
+    rawServiceInputs &&
+    typeof rawServiceInputs === "object" &&
+    !Array.isArray(rawServiceInputs)
+  ) {
+    const values = Object.values(rawServiceInputs);
+    const looksNested = values.some(
+      (value) => value !== null && typeof value === "object" && !Array.isArray(value)
     );
 
-    if (looksNested) {
-      for (const [service, value] of entries) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-          serviceInputs[service] = { ...(value as Record<string, any>) };
-        }
-      }
-    } else {
-      if (!present(p.service)) return null;
-      serviceInputs[String(p.service)] = { ...rawServiceInputs };
-    }
+    // Current BI profile storage returns a flat service-specific object.
+    // Older Laptop 1 adapters may have wrapped that object under ORDER/etc.;
+    // unwrap only the explicitly selected service, never synthesize another one.
+    serviceInputs = looksNested
+      ? nestedInputForService(rawServiceInputs, service)
+      : { ...rawServiceInputs };
   }
 
-  const orderServiceInArray = Array.isArray(p.services)
-    ? p.services.find((s: any) => s?.service_type === "ORDER" || s?.service === "ORDER")
-    : undefined;
-  const explicitOrder = p.service === "ORDER" || Boolean(serviceInputs.ORDER) || Boolean(orderServiceInArray);
+  // Explicit legacy ORDER migration path.
+  if (!serviceInputs && service === "ORDER") {
+    const orderServiceInArray = Array.isArray(p.services)
+      ? p.services.find(
+          (s: any) => canonicalService(s?.service_type ?? s?.service) === "ORDER"
+        )
+      : undefined;
 
-  if (explicitOrder) {
-    const existingOrder = serviceInputs.ORDER ?? {};
     const failedOrdersPerMinute =
-      existingOrder.failed_orders_per_minute ??
       p.failed_orders_per_minute ??
       orderServiceInArray?.failed_orders_per_minute ??
       orderServiceInArray?.orders_per_minute;
     const averageOrderValue =
-      existingOrder.average_order_value ??
       p.average_order_value ??
       p.avg_order_value_usd ??
       p.order_value_usd ??
@@ -159,35 +181,44 @@ export function mapBusinessProfileToLiveSchema(
       orderServiceInArray?.avg_order_value_usd ??
       orderServiceInArray?.order_value_usd;
     const cartRecoveryRate =
-      existingOrder.cart_recovery_rate ??
-      p.cart_recovery_rate ??
-      orderServiceInArray?.cart_recovery_rate;
+      p.cart_recovery_rate ?? orderServiceInArray?.cart_recovery_rate;
 
-    const order: Record<string, any> = {};
-    if (present(failedOrdersPerMinute)) order.failed_orders_per_minute = failedOrdersPerMinute;
-    if (present(averageOrderValue)) order.average_order_value = averageOrderValue;
-    if (present(cartRecoveryRate)) order.cart_recovery_rate = cartRecoveryRate;
-    if (Object.keys(order).length > 0) serviceInputs.ORDER = order;
+    if (present(failedOrdersPerMinute) && present(averageOrderValue)) {
+      serviceInputs = {
+        failed_orders_per_minute: failedOrdersPerMinute,
+        average_order_value: averageOrderValue,
+      };
+      if (present(cartRecoveryRate)) {
+        serviceInputs.cart_recovery_rate = cartRecoveryRate;
+      }
+    }
   }
 
-  if (Object.keys(serviceInputs).length === 0) return null;
+  if (!serviceInputs || Object.keys(serviceInputs).length === 0) return null;
 
   const liveProfile: Record<string, any> = {
+    schema_version: p.schema_version ?? "1.0.0",
+    currency: p.currency ?? "USD",
     monthly_infrastructure_cost: monthlyInfrastructureCost,
     total_active_container_count: Number(totalActiveContainerCount),
     sre_hourly_cost: sreHourlyCost,
     active_incident_engineers: Number(activeIncidentEngineers),
+    service,
     service_inputs: serviceInputs,
   };
 
-  if (!Number.isInteger(liveProfile.total_active_container_count) || liveProfile.total_active_container_count <= 0) {
+  if (
+    !Number.isInteger(liveProfile.total_active_container_count) ||
+    liveProfile.total_active_container_count <= 0
+  ) {
     return null;
   }
-  if (!Number.isInteger(liveProfile.active_incident_engineers) || liveProfile.active_incident_engineers <= 0) {
+  if (
+    !Number.isInteger(liveProfile.active_incident_engineers) ||
+    liveProfile.active_incident_engineers <= 0
+  ) {
     return null;
   }
-
-  if (present(p.currency)) liveProfile.currency = p.currency;
 
   const degradationMultiplier =
     p.infrastructure_degradation_multiplier ?? p.loss_multiplier;
@@ -201,6 +232,10 @@ export function mapBusinessProfileToLiveSchema(
     const n = Number(manualFixMinutes);
     if (!Number.isInteger(n) || n <= 0) return null;
     liveProfile.manual_fix_time_override_minutes = n;
+  }
+
+  if (Array.isArray(p.field_provenance)) {
+    liveProfile.field_provenance = p.field_provenance;
   }
 
   return liveProfile;
@@ -225,7 +260,10 @@ export async function getBusinessProfile(): Promise<BusinessProfile | null> {
       signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
     });
     if (!response.ok) {
-      console.warn(`[BE-Client] Profile fetch failed: ${response.status}`, await readErrorBody(response));
+      console.warn(
+        `[BE-Client] Profile fetch failed: ${response.status}`,
+        await readErrorBody(response)
+      );
       return null;
     }
     return (await response.json()) as BusinessProfile;
@@ -235,7 +273,9 @@ export async function getBusinessProfile(): Promise<BusinessProfile | null> {
   }
 }
 
-export async function setBusinessProfile(profile: BusinessProfile): Promise<boolean> {
+export async function setBusinessProfile(
+  profile: BusinessProfile
+): Promise<boolean> {
   if (!BUSINESS_ENGINE_ENABLED) return false;
   const mapped = mapBusinessProfileToLiveSchema(profile);
   if (!mapped) return false;
@@ -247,7 +287,10 @@ export async function setBusinessProfile(profile: BusinessProfile): Promise<bool
       signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
     });
     if (!response.ok) {
-      console.warn(`[BE-Client] Profile update failed: ${response.status}`, await readErrorBody(response));
+      console.warn(
+        `[BE-Client] Profile update failed: ${response.status}`,
+        await readErrorBody(response)
+      );
       return false;
     }
     return true;
@@ -257,17 +300,24 @@ export async function setBusinessProfile(profile: BusinessProfile): Promise<bool
   }
 }
 
-export async function getIncidentImpact(incidentId: string): Promise<ImpactCalculation | null> {
+export async function getIncidentImpact(
+  incidentId: string
+): Promise<ImpactCalculation | null> {
   if (!BUSINESS_ENGINE_ENABLED) return null;
   try {
-    const response = await fetch(`${BUSINESS_ENGINE_URL}/api/v1/incidents/${encodeURIComponent(incidentId)}/impact/latest`, {
-      method: "GET",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-    });
+    const response = await fetch(
+      `${BUSINESS_ENGINE_URL}/api/v1/incidents/${encodeURIComponent(incidentId)}/impact/latest`,
+      {
+        method: "GET",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
+      }
+    );
     if (!response.ok) {
       if (response.status !== 404) {
-        console.warn(`[BE-Client] Impact fetch failed for ${incidentId}: ${response.status}`);
+        console.warn(
+          `[BE-Client] Impact fetch failed for ${incidentId}: ${response.status}`
+        );
       }
       return null;
     }
@@ -292,7 +342,24 @@ export async function calculateIncidentImpact(
 
   const mappedProfile = mapBusinessProfileToLiveSchema(businessProfile);
   if (!mappedProfile) {
-    console.warn(`[BE-Client] Invalid or incomplete business profile for incident ${incidentId}`);
+    console.warn(
+      `[BE-Client] Invalid or incomplete business profile for incident ${incidentId}`
+    );
+    return null;
+  }
+
+  const incidentService = canonicalService(serviceType);
+  if (!incidentService) {
+    console.warn(`[BE-Client] Unsupported BI service for incident ${incidentId}: ${serviceType}`);
+    return null;
+  }
+
+  // A profile for one business service must never silently price a different
+  // incident service. Fail closed instead of fabricating cross-service inputs.
+  if (mappedProfile.service !== incidentService) {
+    console.warn(
+      `[BE-Client] Incident/profile service mismatch for ${incidentId}: incident=${incidentService}, profile=${mappedProfile.service}`
+    );
     return null;
   }
 
@@ -300,7 +367,7 @@ export async function calculateIncidentImpact(
     schema_version: "1.0.0",
     incident: {
       incident_id: incidentId,
-      service: serviceType,
+      service: incidentService,
       fault_type: faultType,
       severity,
       incident_started_at: incidentStartUtc,
@@ -322,7 +389,10 @@ export async function calculateIncidentImpact(
 
     if (!response.ok) {
       const body = await readErrorBody(response);
-      console.warn(`[BE-Client] Calculation failed for ${incidentId}: ${response.status}`, body);
+      console.warn(
+        `[BE-Client] Calculation failed for ${incidentId}: ${response.status}`,
+        body
+      );
       throw new BusinessEngineHttpError(response.status, body);
     }
 
@@ -349,14 +419,41 @@ export async function healthCheck(): Promise<boolean> {
 // The deployed Mark-1 BI service does not expose the historical aggregate
 // endpoints used by the original mock dashboard. Returning null prevents noisy
 // repeated 404 calls; callers must render authoritative data as unavailable.
-export interface IncidentWithImpact { [key: string]: any }
-export interface ImpactTrend { [key: string]: any }
-export interface SLACompliance { [key: string]: any }
-export interface ROIProjection { [key: string]: any }
-export interface MonthlySummary { [key: string]: any }
+export interface IncidentWithImpact {
+  [key: string]: any;
+}
+export interface ImpactTrend {
+  [key: string]: any;
+}
+export interface SLACompliance {
+  [key: string]: any;
+}
+export interface ROIProjection {
+  [key: string]: any;
+}
+export interface MonthlySummary {
+  [key: string]: any;
+}
 
-export async function getIncidentsWithImpact(_limit = 50, _offset = 0): Promise<IncidentWithImpact[] | null> { return null; }
-export async function getImpactTrending(_timeRangeDays = 30): Promise<ImpactTrend[] | null> { return null; }
-export async function getSLACompliance(): Promise<SLACompliance[] | null> { return null; }
-export async function getROIProjections(): Promise<ROIProjection[] | null> { return null; }
-export async function getMonthlySummary(_monthsBack = 12): Promise<MonthlySummary[] | null> { return null; }
+export async function getIncidentsWithImpact(
+  _limit = 50,
+  _offset = 0
+): Promise<IncidentWithImpact[] | null> {
+  return null;
+}
+export async function getImpactTrending(
+  _timeRangeDays = 30
+): Promise<ImpactTrend[] | null> {
+  return null;
+}
+export async function getSLACompliance(): Promise<SLACompliance[] | null> {
+  return null;
+}
+export async function getROIProjections(): Promise<ROIProjection[] | null> {
+  return null;
+}
+export async function getMonthlySummary(
+  _monthsBack = 12
+): Promise<MonthlySummary[] | null> {
+  return null;
+}
