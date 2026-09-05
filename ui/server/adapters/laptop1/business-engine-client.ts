@@ -1,6 +1,9 @@
 /**
- * Business Impact Engine Client for Node.js/Express
- * Communicates with Business Engine to fetch impact calculations
+ * Business Impact Engine client.
+ *
+ * This module is intentionally fail-closed: values that cannot be mapped from an
+ * explicit Business Profile field are not invented. The browser only talks to
+ * the Laptop 1 BFF; this server-side client is the only BI network boundary.
  */
 
 const BUSINESS_ENGINE_URL =
@@ -13,23 +16,33 @@ const BUSINESS_ENGINE_ENABLED =
   process.env.BUSINESS_ENGINE_ENABLED?.toLowerCase() !== "false";
 
 export interface BusinessProfile {
-  organization_name: string;
-  currency: string;
-  monthly_infrastructure_cost: number;
-  container_count: number;
-  sre_hourly_rate: number;
-  active_incident_engineers: number;
-  services: Array<{
-    service_type: string;
-    transaction_value_usd?: number;
-    transactions_per_minute?: number;
-    success_rate_baseline?: number;
-    default_mttr_minutes: number;
-    sessions_per_minute?: number;
-    value_per_session_usd?: number;
-    order_value_usd?: number;
-    orders_per_minute?: number;
-  }>;
+  currency?: string;
+  monthly_infrastructure_cost?: number | string;
+  total_active_container_count?: number;
+  sre_hourly_cost?: number | string;
+  active_incident_engineers?: number;
+  service?: string;
+  service_inputs?: Record<string, any>;
+  infrastructure_degradation_multiplier?: number | string;
+  manual_fix_time_override_minutes?: number | null;
+
+  // Legacy names are accepted only as explicit migration inputs. They are never
+  // emitted to the live BI engine.
+  monthly_infrastructure_cost_usd?: number | string;
+  total_active_containers?: number;
+  container_count?: number;
+  sre_hourly_rate_usd?: number | string;
+  sre_hourly_rate?: number | string;
+  incident_engineers?: number;
+  loss_multiplier?: number | string;
+  manual_fix_minutes_override?: number | null;
+  failed_orders_per_minute?: number | string;
+  average_order_value?: number | string;
+  avg_order_value_usd?: number | string;
+  order_value_usd?: number | string;
+  cart_recovery_rate?: number | string;
+  services?: Array<Record<string, any>>;
+  [key: string]: any;
 }
 
 export interface ImpactCalculation {
@@ -55,65 +68,188 @@ export interface ImpactCalculation {
   };
 }
 
-export async function getBusinessProfile(): Promise<BusinessProfile | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    console.warn("[BE-Client] Business Engine disabled");
+export class BusinessEngineHttpError extends Error {
+  status: number;
+  body: unknown;
+
+  constructor(status: number, body: unknown) {
+    super(`Business Engine request failed with HTTP ${status}`);
+    this.name = "BusinessEngineHttpError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function present(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== "";
+}
+
+function unwrapProfile(rawProfile: any): any {
+  if (!rawProfile || typeof rawProfile !== "object") return null;
+  return rawProfile.profile?.profile ?? rawProfile.profile ?? rawProfile;
+}
+
+/**
+ * Translate the stored/legacy Laptop 1 profile into the strict Mark-1 BI schema.
+ * Returns null whenever required fields cannot be mapped without guessing.
+ */
+export function mapBusinessProfileToLiveSchema(
+  rawProfile: unknown
+): Record<string, any> | null {
+  const p = unwrapProfile(rawProfile as any);
+  if (!p || typeof p !== "object") return null;
+
+  const monthlyInfrastructureCost =
+    p.monthly_infrastructure_cost ?? p.monthly_infrastructure_cost_usd;
+  const totalActiveContainerCount =
+    p.total_active_container_count ?? p.total_active_containers ?? p.container_count;
+  const sreHourlyCost =
+    p.sre_hourly_cost ?? p.sre_hourly_rate_usd ?? p.sre_hourly_rate;
+  const activeIncidentEngineers =
+    p.active_incident_engineers ?? p.incident_engineers;
+
+  if (
+    !present(monthlyInfrastructureCost) ||
+    !present(totalActiveContainerCount) ||
+    !present(sreHourlyCost) ||
+    !present(activeIncidentEngineers)
+  ) {
     return null;
   }
 
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/business-profile`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
+  const serviceInputs: Record<string, any> = {};
+  const rawServiceInputs = p.service_inputs;
+
+  if (rawServiceInputs && typeof rawServiceInputs === "object" && !Array.isArray(rawServiceInputs)) {
+    const entries = Object.entries(rawServiceInputs);
+    const looksNested = entries.some(([, value]) =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
     );
 
+    if (looksNested) {
+      for (const [service, value] of entries) {
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          serviceInputs[service] = { ...(value as Record<string, any>) };
+        }
+      }
+    } else {
+      if (!present(p.service)) return null;
+      serviceInputs[String(p.service)] = { ...rawServiceInputs };
+    }
+  }
+
+  const orderServiceInArray = Array.isArray(p.services)
+    ? p.services.find((s: any) => s?.service_type === "ORDER" || s?.service === "ORDER")
+    : undefined;
+  const explicitOrder = p.service === "ORDER" || Boolean(serviceInputs.ORDER) || Boolean(orderServiceInArray);
+
+  if (explicitOrder) {
+    const existingOrder = serviceInputs.ORDER ?? {};
+    const failedOrdersPerMinute =
+      existingOrder.failed_orders_per_minute ??
+      p.failed_orders_per_minute ??
+      orderServiceInArray?.failed_orders_per_minute ??
+      orderServiceInArray?.orders_per_minute;
+    const averageOrderValue =
+      existingOrder.average_order_value ??
+      p.average_order_value ??
+      p.avg_order_value_usd ??
+      p.order_value_usd ??
+      orderServiceInArray?.average_order_value ??
+      orderServiceInArray?.avg_order_value_usd ??
+      orderServiceInArray?.order_value_usd;
+    const cartRecoveryRate =
+      existingOrder.cart_recovery_rate ??
+      p.cart_recovery_rate ??
+      orderServiceInArray?.cart_recovery_rate;
+
+    const order: Record<string, any> = {};
+    if (present(failedOrdersPerMinute)) order.failed_orders_per_minute = failedOrdersPerMinute;
+    if (present(averageOrderValue)) order.average_order_value = averageOrderValue;
+    if (present(cartRecoveryRate)) order.cart_recovery_rate = cartRecoveryRate;
+    if (Object.keys(order).length > 0) serviceInputs.ORDER = order;
+  }
+
+  if (Object.keys(serviceInputs).length === 0) return null;
+
+  const liveProfile: Record<string, any> = {
+    monthly_infrastructure_cost: monthlyInfrastructureCost,
+    total_active_container_count: Number(totalActiveContainerCount),
+    sre_hourly_cost: sreHourlyCost,
+    active_incident_engineers: Number(activeIncidentEngineers),
+    service_inputs: serviceInputs,
+  };
+
+  if (!Number.isInteger(liveProfile.total_active_container_count) || liveProfile.total_active_container_count <= 0) {
+    return null;
+  }
+  if (!Number.isInteger(liveProfile.active_incident_engineers) || liveProfile.active_incident_engineers <= 0) {
+    return null;
+  }
+
+  if (present(p.currency)) liveProfile.currency = p.currency;
+
+  const degradationMultiplier =
+    p.infrastructure_degradation_multiplier ?? p.loss_multiplier;
+  if (present(degradationMultiplier)) {
+    liveProfile.infrastructure_degradation_multiplier = degradationMultiplier;
+  }
+
+  const manualFixMinutes =
+    p.manual_fix_time_override_minutes ?? p.manual_fix_minutes_override;
+  if (present(manualFixMinutes)) {
+    const n = Number(manualFixMinutes);
+    if (!Number.isInteger(n) || n <= 0) return null;
+    liveProfile.manual_fix_time_override_minutes = n;
+  }
+
+  return liveProfile;
+}
+
+async function readErrorBody(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+export async function getBusinessProfile(): Promise<BusinessProfile | null> {
+  if (!BUSINESS_ENGINE_ENABLED) return null;
+  try {
+    const response = await fetch(`${BUSINESS_ENGINE_URL}/api/v1/business-profile`, {
+      method: "GET",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
+    });
     if (!response.ok) {
-      console.warn(
-        `[BE-Client] Profile fetch failed: ${response.status}`,
-        await response.text()
-      );
+      console.warn(`[BE-Client] Profile fetch failed: ${response.status}`, await readErrorBody(response));
       return null;
     }
-
-    const data = await response.json();
-    return data;
+    return (await response.json()) as BusinessProfile;
   } catch (error) {
     console.warn(`[BE-Client] Could not fetch business profile: ${error}`);
     return null;
   }
 }
 
-export async function setBusinessProfile(
-  profile: BusinessProfile
-): Promise<boolean> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    console.warn("[BE-Client] Business Engine disabled");
-    return false;
-  }
-
+export async function setBusinessProfile(profile: BusinessProfile): Promise<boolean> {
+  if (!BUSINESS_ENGINE_ENABLED) return false;
+  const mapped = mapBusinessProfileToLiveSchema(profile);
+  if (!mapped) return false;
   try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/business-profile`,
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(profile),
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
+    const response = await fetch(`${BUSINESS_ENGINE_URL}/api/v1/business-profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(mapped),
+      signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
+    });
     if (!response.ok) {
-      console.warn(
-        `[BE-Client] Profile update failed: ${response.status}`,
-        await response.text()
-      );
+      console.warn(`[BE-Client] Profile update failed: ${response.status}`, await readErrorBody(response));
       return false;
     }
-
     return true;
   } catch (error) {
     console.warn(`[BE-Client] Could not set business profile: ${error}`);
@@ -121,38 +257,23 @@ export async function setBusinessProfile(
   }
 }
 
-export async function getIncidentImpact(
-  incidentId: string
-): Promise<ImpactCalculation | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
+export async function getIncidentImpact(incidentId: string): Promise<ImpactCalculation | null> {
+  if (!BUSINESS_ENGINE_ENABLED) return null;
   try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/incidents/${incidentId}/impact/latest`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
+    const response = await fetch(`${BUSINESS_ENGINE_URL}/api/v1/incidents/${encodeURIComponent(incidentId)}/impact/latest`, {
+      method: "GET",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
+    });
     if (!response.ok) {
       if (response.status !== 404) {
-        console.warn(
-          `[BE-Client] Impact fetch failed for ${incidentId}: ${response.status}`
-        );
+        console.warn(`[BE-Client] Impact fetch failed for ${incidentId}: ${response.status}`);
       }
       return null;
     }
-
-    const data = await response.json();
-    return data;
+    return (await response.json()) as ImpactCalculation;
   } catch (error) {
-    console.warn(
-      `[BE-Client] Could not fetch impact for ${incidentId}: ${error}`
-    );
+    console.warn(`[BE-Client] Could not fetch impact for ${incidentId}: ${error}`);
     return null;
   }
 }
@@ -167,7 +288,11 @@ export async function calculateIncidentImpact(
   autoSreElapsedMinutes: number | null,
   businessProfile: unknown
 ): Promise<ImpactCalculation | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
+  if (!BUSINESS_ENGINE_ENABLED) return null;
+
+  const mappedProfile = mapBusinessProfileToLiveSchema(businessProfile);
+  if (!mappedProfile) {
+    console.warn(`[BE-Client] Invalid or incomplete business profile for incident ${incidentId}`);
     return null;
   }
 
@@ -182,252 +307,56 @@ export async function calculateIncidentImpact(
       calculation_time: new Date().toISOString(),
       degraded_container_count: degradedContainerCount,
     },
-    business_profile: businessProfile,
+    business_profile: mappedProfile,
     auto_sre_elapsed_minutes: autoSreElapsedMinutes,
     field_provenance: [],
   };
 
   try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/impact/calculate`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
+    const response = await fetch(`${BUSINESS_ENGINE_URL}/api/v1/impact/calculate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
+    });
 
     if (!response.ok) {
-      console.warn(
-        `[BE-Client] Calculation failed for ${incidentId}: ${response.status}`,
-        await response.text()
-      );
-      return null;
+      const body = await readErrorBody(response);
+      console.warn(`[BE-Client] Calculation failed for ${incidentId}: ${response.status}`, body);
+      throw new BusinessEngineHttpError(response.status, body);
     }
 
-    return await response.json();
+    return (await response.json()) as ImpactCalculation;
   } catch (error) {
-    console.warn(
-      `[BE-Client] Could not calculate impact for ${incidentId}: ${error}`
-    );
+    if (error instanceof BusinessEngineHttpError) throw error;
+    console.warn(`[BE-Client] Could not calculate impact for ${incidentId}: ${error}`);
     return null;
   }
 }
 
 export async function healthCheck(): Promise<boolean> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return true;
-  }
-
+  if (!BUSINESS_ENGINE_ENABLED) return true;
   try {
     const response = await fetch(`${BUSINESS_ENGINE_URL}/healthz`, {
       signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
     });
     return response.ok;
-  } catch (error) {
+  } catch {
     return false;
   }
 }
 
-export interface IncidentWithImpact {
-  incident_id: string;
-  title: string;
-  service_type: string;
-  severity: string;
-  status: string;
-  start_time_utc: string;
-  duration_minutes: number;
-  impact?: ImpactCalculation;
-}
+// The deployed Mark-1 BI service does not expose the historical aggregate
+// endpoints used by the original mock dashboard. Returning null prevents noisy
+// repeated 404 calls; callers must render authoritative data as unavailable.
+export interface IncidentWithImpact { [key: string]: any }
+export interface ImpactTrend { [key: string]: any }
+export interface SLACompliance { [key: string]: any }
+export interface ROIProjection { [key: string]: any }
+export interface MonthlySummary { [key: string]: any }
 
-export async function getIncidentsWithImpact(
-  limit: number = 50,
-  offset: number = 0
-): Promise<IncidentWithImpact[] | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/incidents?limit=${limit}&offset=${offset}`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        `[BE-Client] Incidents fetch failed: ${response.status}`
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    return data.incidents || [];
-  } catch (error) {
-    console.warn(`[BE-Client] Could not fetch incidents: ${error}`);
-    return null;
-  }
-}
-
-export interface ImpactTrend {
-  timestamp_utc: string;
-  average_burn_rate: number;
-  total_projected_savings: number;
-  incident_count: number;
-}
-
-export async function getImpactTrending(
-  timeRangeDays: number = 30
-): Promise<ImpactTrend[] | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/impact/trending?days=${timeRangeDays}`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        `[BE-Client] Trending fetch failed: ${response.status}`
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    return data.trends || [];
-  } catch (error) {
-    console.warn(`[BE-Client] Could not fetch impact trends: ${error}`);
-    return null;
-  }
-}
-
-export interface SLACompliance {
-  service_type: string;
-  target_sla_percent: number;
-  actual_uptime_percent: number;
-  compliance_status: "COMPLIANT" | "AT_RISK" | "BREACHED";
-  incidents_this_period: number;
-  projected_recovery: string;
-}
-
-export async function getSLACompliance(): Promise<SLACompliance[] | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/sla/compliance`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        `[BE-Client] SLA compliance fetch failed: ${response.status}`
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    return data.compliance || [];
-  } catch (error) {
-    console.warn(`[BE-Client] Could not fetch SLA compliance: ${error}`);
-    return null;
-  }
-}
-
-export interface ROIProjection {
-  scenario: string;
-  manual_loss_monthly: number;
-  auto_sre_loss_monthly: number;
-  projected_savings_monthly: number;
-  roi_percent: number;
-  confidence: number;
-}
-
-export async function getROIProjections(): Promise<ROIProjection[] | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/impact/roi-projections`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        `[BE-Client] ROI projections fetch failed: ${response.status}`
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    return data.projections || [];
-  } catch (error) {
-    console.warn(`[BE-Client] Could not fetch ROI projections: ${error}`);
-    return null;
-  }
-}
-
-export interface MonthlySummary {
-  month_utc: string;
-  total_incidents: number;
-  total_savings_usd: number;
-  average_burn_rate: number;
-  average_confidence: number;
-  sre_hours_saved: number;
-}
-
-export async function getMonthlySummary(
-  monthsBack: number = 12
-): Promise<MonthlySummary[] | null> {
-  if (!BUSINESS_ENGINE_ENABLED) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `${BUSINESS_ENGINE_URL}/api/v1/impact/monthly-summary?months=${monthsBack}`,
-      {
-        method: "GET",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(BUSINESS_ENGINE_TIMEOUT),
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        `[BE-Client] Monthly summary fetch failed: ${response.status}`
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    return data.summary || [];
-  } catch (error) {
-    console.warn(`[BE-Client] Could not fetch monthly summary: ${error}`);
-    return null;
-  }
-}
+export async function getIncidentsWithImpact(_limit = 50, _offset = 0): Promise<IncidentWithImpact[] | null> { return null; }
+export async function getImpactTrending(_timeRangeDays = 30): Promise<ImpactTrend[] | null> { return null; }
+export async function getSLACompliance(): Promise<SLACompliance[] | null> { return null; }
+export async function getROIProjections(): Promise<ROIProjection[] | null> { return null; }
+export async function getMonthlySummary(_monthsBack = 12): Promise<MonthlySummary[] | null> { return null; }
