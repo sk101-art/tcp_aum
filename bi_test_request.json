@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0.0",
+  "incident": {
+    "incident_id": "order-service_51",
+    "service": "ORDER",
+    "fault_type": "order_service_unavailable",
+    "severity": "HIGH",
+    "incident_started_at": "2026-09-05T02:37:41Z",
+    "calculation_time": "2026-09-05T02:40:15Z",
+    "degraded_container_count": 1
+  },
+  "business_profile": {
+    "schema_version": "1.0.0",
+    "currency": "USD",
+    "monthly_infrastructure_cost": 50000,
+    "total_active_container_count": 250,
+    "sre_hourly_cost": 150,
+    "active_incident_engineers": 2,
+    "service": "ORDER",
+    "service_inputs": {
+      "failed_orders_per_minute": 100,
+      "average_order_value": 75.0,
+      "cart_recovery_rate": 0.20
+    },
+    "infrastructure_degradation_multiplier": 1.80,
+    "manual_fix_time_override_minutes": 8,
+    "field_provenance": []
+  },
+  "auto_sre_elapsed_minutes": 3,
+  "field_provenance": []
+}
+
